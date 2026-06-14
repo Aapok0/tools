@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+
+repo_path=$1
+cd "$repo_path" || return 1
+https_url=$(git config --get remote.origin.url)
+ssh_url=$(echo "$https_url" | sed 's|https://github\.com/|git@github.com:|')
+if [ "$https_url" != "$ssh_url" ]; then
+    git remote set-url origin "$ssh_url"
+fi
+cd - > /dev/null || return 1

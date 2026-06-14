@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+# /proc/meminfo and Linux size tools (fallocate -l NG, lvcreate -L NG) use
+# binary units: KiB and GiB (1024-based). GB (1000-based) is not used here.
+
+usage() {
+    cat <<'EOF'
+Usage: check-swap-size [OPTIONS]
+
+Recommend swap size from RAM using:
+  - hibernation:    RAM + sqrt(RAM) GiB
+  - no hibernation: max(2, sqrt(RAM)) GiB
+
+Sizes match Linux tooling: fallocate -l NG, lvcreate -L NG (G = GiB).
+
+Options:
+  -h, --help              Show this help
+  -H, --hibernation       Assume hibernation support (non-interactive)
+  -n, --no-hibernation    Assume no hibernation (non-interactive)
+  -r, --ram-gib N         Simulate with N GiB RAM instead of reading /proc/meminfo
+
+Without -H/-n, prompts interactively for hibernation.
+
+Linux only (/proc/meminfo, values in KiB).
+EOF
+}
+
+_kib_to_gib_round_up() {
+    echo $(( ($1 + 1048575) / 1048576 ))
+}
+
+_kib_to_gib_display() {
+    awk -v kib="$1" 'BEGIN { printf "%.1f", kib / 1048576 }'
+}
+
+_get_total_ram_gib() {
+    local ram_kib
+
+    ram_kib=$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo)
+    [[ -n "$ram_kib" ]] || {
+        echo "Error: could not read MemTotal from /proc/meminfo" >&2
+        exit 1
+    }
+    _kib_to_gib_round_up "$ram_kib"
+}
+
+_get_swap_gib() {
+    local swap_kib
+
+    swap_kib=$(awk '/^SwapTotal:/ { print $2; exit }' /proc/meminfo)
+    [[ -n "$swap_kib" ]] || {
+        echo "Error: could not read SwapTotal from /proc/meminfo" >&2
+        exit 1
+    }
+    _kib_to_gib_display "$swap_kib"
+}
+
+_calculate_sqrt() {
+    local num=$1
+    local sqrt=0
+    local bit=1
+
+    while [ $((bit * bit)) -le "$num" ]; do
+        bit=$((bit * 2))
+    done
+    bit=$((bit / 2))
+
+    while [ "$bit" -gt 0 ]; do
+        if [ $(((sqrt + bit) * (sqrt + bit))) -le "$num" ]; then
+            sqrt=$((sqrt + bit))
+        fi
+        bit=$((bit / 2))
+    done
+
+    echo "$sqrt"
+}
+
+_recommend_swap_gib() {
+    local ram=$1 hibernation=$2 sqrt_ram swap_gib
+
+    sqrt_ram=$(_calculate_sqrt "$ram")
+
+    if [[ "$hibernation" == true ]]; then
+        swap_gib=$((ram + sqrt_ram))
+        echo "Swap size for hibernation: ${swap_gib}GiB (RAM: ${ram}GiB + sqrt(RAM): ${sqrt_ram}GiB)"
+        echo "Example: fallocate -l ${swap_gib}G /swapfile"
+    else
+        swap_gib=$sqrt_ram
+        if [ "$swap_gib" -lt 2 ]; then
+            swap_gib=2
+        fi
+        echo "Swap size without hibernation: ${swap_gib}GiB (max(2, sqrt(RAM): ${sqrt_ram}GiB))"
+        echo "Example: fallocate -l ${swap_gib}G /swapfile"
+    fi
+}
+
+_prompt_hibernation() {
+    local response
+
+    read -r -p "Do you need hibernation support? (y/n): " response
+
+    if [[ "$response" =~ ^[Yy]$ ]]; then
+        echo true
+    else
+        echo false
+    fi
+}
+
+hibernation=""
+ram_gib_override=""
+simulated=0
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+    -h | --help) usage; exit 0 ;;
+    -H | --hibernation) hibernation=true; shift ;;
+    -n | --no-hibernation) hibernation=false; shift ;;
+    -r | --ram-gib)
+        if [[ $# -lt 2 || ! "$2" =~ ^[0-9]+$ || "$2" -eq 0 ]]; then
+            echo "Error: --ram-gib requires a positive integer" >&2
+            exit 2
+        fi
+        ram_gib_override=$2
+        simulated=1
+        shift 2
+        ;;
+    -*) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+    *)
+        echo "Unexpected argument: $1" >&2
+        usage >&2
+        exit 2
+        ;;
+    esac
+done
+
+if [[ -z "$hibernation" ]]; then
+    hibernation=$(_prompt_hibernation)
+fi
+
+if [[ -n "$ram_gib_override" ]]; then
+    ram_gib=$ram_gib_override
+else
+    ram_gib=$(_get_total_ram_gib)
+fi
+
+current_swap_gib=$(_get_swap_gib)
+
+if [[ "$simulated" -eq 1 ]]; then
+    printf 'RAM: %sGiB (simulated)\n' "$ram_gib"
+    printf 'Current swap: %sGiB (system)\n\n' "$current_swap_gib"
+else
+    printf 'RAM: %sGiB (system)\n' "$ram_gib"
+    printf 'Current swap: %sGiB\n\n' "$current_swap_gib"
+fi
+_recommend_swap_gib "$ram_gib" "$hibernation"
